@@ -1,0 +1,10 @@
+//go:build windows
+
+package main
+
+// guardBinary is the guard's file name here.
+const guardBinary = "guard.exe"
+
+// installDirs is where else to look for the guard and its config. Nowhere: the
+// installer puts all three files in one directory.
+func installDirs() []string { return nil }

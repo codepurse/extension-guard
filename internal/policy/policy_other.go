@@ -1,13 +1,10 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package policy
 
-import "errors"
-
-// errWindowsOnly is returned by the enforcement entry points on platforms with
-// no real implementation (currently macOS). Windows and Linux have their own
-// files; this stub keeps the package compiling everywhere else.
-var errWindowsOnly = errors.New("policy enforcement is not supported on this platform")
+// The enforcement entry points on a platform with no implementation. Windows,
+// Linux and macOS have their own files; these keep the package compiling
+// everywhere else, and refuse with errWindowsOnly (browserblock_other.go).
 
 // Apply is a no-op stub on non-Windows platforms.
 func Apply(cfg Config) error { return errWindowsOnly }

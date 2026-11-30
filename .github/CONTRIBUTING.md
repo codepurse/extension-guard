@@ -24,15 +24,17 @@ By participating in this project you agree to abide by our
 ## Development setup
 
 This is a single Go codebase; OS-specific behavior is selected at build time via
-Go build tags (`*_windows.go` / `*_linux.go`), so it is one app, not two.
+Go build tags (`*_windows.go` / `*_linux.go` / `*_darwin.go`), so it is one app,
+not three.
 
 ### Prerequisites
 
-- **Go 1.25+**
+- **Go 1.26+**
 - **Node.js LTS** — used by [Wails](https://wails.io) for the status UI
-- **Wails CLI** — `go install github.com/wailsapp/wails/v2/cmd/wails@latest`
+- **Wails CLI** — `go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0`
 - **Windows only:** Inno Setup 6 (installer) and the WebView2 runtime
 - **Linux only:** `build-essential libgtk-3-dev libwebkit2gtk-4.1-dev`
+- **macOS only:** the Xcode command line tools (`xcode-select --install`)
 
 ### Build & test
 
@@ -55,6 +57,13 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 bash build-linux.sh
 ```
 
+```sh
+# macOS: guard + status UI + config into release-macos/
+bash build-macos.sh
+# macOS: vet, race tests, statement coverage, and read-only CLI checks
+bash scripts/test-macos.sh
+```
+
 The `guard` engine is cross-compile-friendly, but the Wails status UI links
 native GTK/WebKit on Linux and WebView2 on Windows, so the UI must be built on
 its target OS.
@@ -66,8 +75,12 @@ its target OS.
 2. **Keep changes focused.** One logical change per pull request.
 3. **Match the surrounding code** — naming, structure, and comment density.
 4. **Respect the platform split.** Windows-only code goes in `*_windows.go`,
-   Linux-only in `*_linux.go`, and shared fallbacks in `*_other.go`. Keep the
-   cross-platform interface identical so both builds stay in sync.
+   Linux-only in `*_linux.go`, macOS-only in `*_darwin.go`, and shared fallbacks
+   in `*_other.go`. Keep the cross-platform interface identical so every build
+   stays in sync - `GOOS=darwin go vet ./cmd/... ./internal/...` checks the macOS
+   one from any machine.
+   A test that exercises platform code must not touch the machine it runs on:
+   point it at a temporary directory, as `internal/policy/darwin_test.go` does.
 5. **Add or update tests** for behavior changes. Table-driven tests are the norm
    in this repo (see the existing `*_test.go` files).
 6. **Update docs** when you change user-facing behavior, CLI flags, or config.

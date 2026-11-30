@@ -61,6 +61,7 @@ unreachable rather than guessed at.
 | 10 | **Private-window hardening** | done |
 | 11 | **Unreachable-browser blocking** | done |
 | 12 | **Linux** port | partial - the policy writer builds, the browser block does not |
+| 13 | **macOS** port | experimental. Native tests pass. Browser enforcement still needs end-to-end verification, and Safari remains available. See [docs/macos.md](docs/macos.md). |
 
 ## Using it
 
@@ -101,6 +102,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 Produces `guard.exe`, the status window, an installer and `manifest.json` in
 `release\`. A local build is unsigned.
+
+On macOS 13 or later, `bash build-macos.sh` builds the experimental port into
+`release-macos/`. Run `bash scripts/test-macos.sh` for native tests and read-only
+CLI checks. See [the macOS guide](docs/macos.md) for installation and browser
+verification.
 
 ## Licence
 

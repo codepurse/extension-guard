@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package scm
 
@@ -71,3 +71,6 @@ func ClearTrustedConfig() error { return errWindowsOnly }
 
 // ClearWrittenTargets is a no-op stub on unsupported platforms.
 func ClearWrittenTargets() error { return errWindowsOnly }
+
+// CheckState is used by macOS commands to check their on-disk state store.
+func CheckState() error { return nil }
