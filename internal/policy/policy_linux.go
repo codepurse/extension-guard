@@ -313,13 +313,3 @@ func readFirefoxDoc() map[string]any {
 	}
 	return doc
 }
-
-// childMap returns parent[key] as a map, creating it if absent or the wrong type.
-func childMap(parent map[string]any, key string) map[string]any {
-	if m, ok := parent[key].(map[string]any); ok {
-		return m
-	}
-	m := map[string]any{}
-	parent[key] = m
-	return m
-}

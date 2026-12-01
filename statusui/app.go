@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codepurse/extension-guard/internal/activity"
@@ -30,6 +32,7 @@ import (
 // App is the object Wails binds to the page.
 type App struct {
 	ctx     context.Context
+	cfgMu   sync.Mutex
 	cfg     policy.Config
 	cfgPath string
 }
@@ -137,12 +140,10 @@ func (a *App) startup(ctx context.Context) { a.ctx = ctx }
 // trusted copy, and this window has to show what is enforced rather than what the
 // file says.
 func (a *App) GetStatus() Status {
-	if cfg, err := policy.LoadEnforced(a.cfgPath); err == nil {
-		a.cfg = cfg
-	}
+	cfg := a.currentConfig()
 
 	installed := policy.DetectBrowsers()
-	verify := policy.Verify(a.cfg)
+	verify := policy.Verify(cfg)
 
 	byKind := make(map[policy.Kind]policy.Status, len(verify))
 	for _, s := range verify {
@@ -166,8 +167,8 @@ func (a *App) GetStatus() Status {
 		})
 	}
 
-	exts := make([]ExtensionRow, 0, len(a.cfg.Extensions))
-	for _, e := range a.cfg.Extensions {
+	exts := make([]ExtensionRow, 0, len(cfg.Extensions))
+	for _, e := range cfg.Extensions {
 		row := ExtensionRow{
 			Name:    e.Name,
 			Label:   strings.TrimSpace(e.Label),
@@ -210,14 +211,24 @@ func (a *App) GetStatus() Status {
 		Version:             buildinfo.Version,
 		Extensions:          exts,
 		Browsers:            browsers,
-		BlockUnsupported:    a.cfg.BlockUnsupported,
+		BlockUnsupported:    cfg.BlockUnsupported,
 		Unmanaged:           unmanaged,
 		UnmanagedScanned:    policy.BrowserScanSupported(),
-		PrivateBrowsing:     a.cfg.Hardened().PrivateBrowsing,
-		PrivateBrowsingOpen: a.cfg.PrivateBrowsingOpen(),
+		PrivateBrowsing:     cfg.Hardened().PrivateBrowsing,
+		PrivateBrowsingOpen: cfg.PrivateBrowsingOpen(),
 	}
 	st.Protected, st.Summary, st.Detail = verdict(st, lockedBrowsers, presentBrowsers)
 	return st
+}
+
+// currentConfig refreshes and returns an immutable snapshot for a Wails call.
+func (a *App) currentConfig() policy.Config {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if cfg, err := policy.LoadEnforced(a.cfgPath); err == nil {
+		a.cfg = cfg
+	}
+	return a.cfg
 }
 
 // verdict turns the state into the one sentence the circle carries.
@@ -246,6 +257,9 @@ func verdict(s Status, locked, present int) (bool, string, string) {
 
 	// Locked everywhere it can be - now the two holes beside it.
 	var holes []string
+	if runtime.GOOS == "darwin" && !s.UnmanagedScanned {
+		holes = append(holes, "Safari remains available")
+	}
 	if s.PrivateBrowsingOpen {
 		holes = append(holes, "private windows carry none of them")
 	}
@@ -275,7 +289,7 @@ func verdict(s Status, locked, present int) (bool, string, string) {
 // browser carrying none of the locked extensions - a way round every lock at once
 // - so it takes the password, which the elevated guard re-checks.
 func (a *App) SetBlockUnsupported(on bool, password string) ActionResult {
-	if a.cfg.BlockUnsupported == on {
+	if a.currentConfig().BlockUnsupported == on {
 		return ActionResult{OK: true, Message: "Already " + blockedWord(on) + "."}
 	}
 	args := []string{"-config", a.cfgPath}
@@ -296,7 +310,7 @@ func (a *App) SetBlockUnsupported(on bool, password string) ActionResult {
 
 // SetPrivateBrowsing pins private and guest windows off, or hands them back.
 func (a *App) SetPrivateBrowsing(on bool, password string) ActionResult {
-	if a.cfg.Hardened().PrivateBrowsing == on {
+	if a.currentConfig().Hardened().PrivateBrowsing == on {
 		return ActionResult{OK: true, Message: "Already " + onOffWord(on) + "."}
 	}
 	args := []string{"-config", a.cfgPath}
@@ -392,31 +406,14 @@ func (a *App) execGuard(args []string, okMsg string) ActionResult {
 	code, err := runElevatedAndWait(guardExe, args, false)
 	if err != nil {
 		if errors.Is(err, errElevationCancelled) {
-			return ActionResult{Message: "Cancelled at the Windows permission prompt."}
+			return ActionResult{Message: "Cancelled at the administrator prompt."}
 		}
 		return ActionResult{Message: "Could not run the guard: " + err.Error()}
 	}
 	if code != 0 {
 		return ActionResult{Message: fmt.Sprintf("The guard reported an error (exit code %d).", code)}
 	}
-	// The config it just changed is what the next status read has to see.
-	if cfg, err := policy.LoadEnforced(a.cfgPath); err == nil {
-		a.cfg = cfg
-	}
 	return ActionResult{OK: true, Message: okMsg}
-}
-
-// guardPath is the guard executable beside this window.
-func (a *App) guardPath() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", errors.New("could not locate this program")
-	}
-	p := filepath.Join(filepath.Dir(exe), "guard.exe")
-	if !fileExists(p) {
-		return "", errors.New("guard.exe is not beside this window")
-	}
-	return p, nil
 }
 
 // passwordArgs verifies the password here before spending the Windows prompt on
@@ -425,6 +422,14 @@ func (a *App) guardPath() (string, error) {
 func passwordArgs(password, what string) ([]string, *ActionResult) {
 	hash, ok := scm.GetPasswordHash()
 	if !ok {
+		// Off Windows the hash is in a file only root can read, and this window is
+		// not root - so "no hash" here says nothing about whether one is set.
+		// Checking first is a courtesy that saves a prompt; the check that counts
+		// is the guard's own, made after elevation, and it gets the password as
+		// typed.
+		if runtime.GOOS != "windows" {
+			return []string{"-password", password}, nil
+		}
 		return nil, &ActionResult{Message: "No password is set. Install protection first."}
 	}
 	if !auth.Verify(hash, password) {
@@ -520,6 +525,11 @@ func calendarDaysBetween(t, now time.Time) int {
 func defaultConfigPath() string {
 	if exe, err := os.Executable(); err == nil {
 		if p := filepath.Join(filepath.Dir(exe), "extension-ids.json"); fileExists(p) {
+			return p
+		}
+	}
+	for _, dir := range installDirs() {
+		if p := filepath.Join(dir, "extension-ids.json"); fileExists(p) {
 			return p
 		}
 	}

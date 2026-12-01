@@ -23,3 +23,6 @@ func Hash(plain string) (string, error) {
 func Verify(hash, plain string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
+
+// MaxLength is bcrypt’s maximum accepted password length in bytes.
+const MaxLength = 72

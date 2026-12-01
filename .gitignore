@@ -29,6 +29,11 @@
 !/statusui/frontend/dist/
 !/statusui/frontend/dist/**
 
-# Release output (built by build.ps1 / build-linux.sh)
+# Release output (built by build.ps1 / build-linux.sh / build-macos.sh)
 /release/
 /release-linux/
+/release-macos/
+/.release-macos.*/
+
+# Legacy output from older macOS test runs
+/macos-test-results.txt

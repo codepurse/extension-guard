@@ -3,8 +3,11 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 
 	"github.com/codepurse/extension-guard/internal/scm"
 )
@@ -57,6 +60,7 @@ const (
 	TrustRepaired
 )
 
+// String returns the trust result for logs.
 func (t Trust) String() string {
 	switch t {
 	case TrustOK:
@@ -90,40 +94,32 @@ func (c Config) Canonical() ([]byte, error) {
 // rewrite is not fatal - enforcing the right config matters more than fixing the
 // file, and the next cycle tries again.
 func LoadTrusted(path string) (Config, Trust, error) {
-	diskCfg, diskErr := LoadConfig(path)
-
 	trusted, haveTrusted := getTrusted()
 	if !haveTrusted {
-		// Nothing recorded yet: adopt what is on disk and remember it.
-		if diskErr != nil {
-			return Config{}, TrustAdopted, diskErr
+		diskCfg, err := LoadConfig(path)
+		if err != nil {
+			return Config{}, TrustAdopted, err
 		}
 		canon, err := diskCfg.Canonical()
 		if err != nil {
-			return diskCfg, TrustAdopted, err
+			return Config{}, TrustAdopted, err
 		}
-		// Best-effort: an unprivileged caller (the status window) cannot write the
-		// state store, and should still get a usable config back.
-		_ = setTrusted(canon)
-		return diskCfg, TrustAdopted, nil
-	}
-
-	var trustedCfg Config
-	if err := json.Unmarshal(trusted, &trustedCfg); err != nil {
-		// The recorded copy is unreadable, which is worse than useless. Fall back to
-		// disk and re-record it rather than enforce nothing.
-		if diskErr != nil {
-			return Config{}, TrustAdopted, fmt.Errorf("trusted config unreadable (%v) and %w", err, diskErr)
-		}
-		if canon, cErr := diskCfg.Canonical(); cErr == nil {
-			_ = setTrusted(canon)
+		if err := setTrusted(canon); err != nil && mustSaveTrusted() {
+			return Config{}, TrustAdopted, fmt.Errorf("record trusted config: %w", err)
 		}
 		return diskCfg, TrustAdopted, nil
 	}
 
+	// A damaged trusted copy must not authorize adoption of a possibly edited
+	// mirror. The running daemon retains its last valid configuration.
+	trustedCfg, err := decodeTrustedConfig(trusted)
+	if err != nil {
+		return Config{}, TrustOK, err
+	}
+	diskCfg, diskErr := LoadConfig(path)
 	if diskErr != nil {
 		// Unreadable or missing file, but we know what it should contain.
-		_ = os.WriteFile(path, trusted, 0o644)
+		_ = writeConfigMirror(path, trusted)
 		return trustedCfg, TrustRepaired, nil
 	}
 
@@ -135,7 +131,7 @@ func LoadTrusted(path string) (Config, Trust, error) {
 		return diskCfg, TrustOK, nil
 	}
 
-	_ = os.WriteFile(path, trusted, 0o644)
+	_ = writeConfigMirror(path, trusted)
 	return trustedCfg, TrustRepaired, nil
 }
 
@@ -162,26 +158,37 @@ func LoadTrusted(path string) (Config, Trust, error) {
 // dutifully overwrote it with the trusted copy from the developer's own install.
 // A read that cannot write cannot make that mistake.
 func LoadEnforced(path string) (Config, error) {
-	if cfg, ok := TrustedConfig(); ok {
-		return cfg, nil
+	if data, ok := getTrusted(); ok {
+		return decodeTrustedConfig(data)
 	}
 	return LoadConfig(path)
 }
 
-// TrustedConfig returns the recorded config and whether one exists. Callers that
-// need to compare a proposed change against what is currently enforced use this
-// rather than reading the file, which is only a mirror.
+// TrustedConfig returns a usable recorded config and whether one is available.
 func TrustedConfig() (Config, bool) {
-	data, ok := getTrusted()
-	if !ok {
+	data, exists := getTrusted()
+	if !exists {
 		return Config{}, false
 	}
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, false
-	}
-	return cfg, true
+	cfg, err := decodeTrustedConfig(data)
+	return cfg, err == nil
 }
+
+// decodeTrustedConfig rejects damaged records and JSON null before enforcement.
+func decodeTrustedConfig(data []byte) (Config, error) {
+	var cfg *Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("read trusted config: %w", err)
+	}
+	if cfg == nil {
+		return Config{}, errors.New("trusted config must be a JSON object")
+	}
+	return *cfg, nil
+}
+
+// mustSaveTrusted distinguishes a macOS root operation from a development
+// caller that can write a local config without a service state store.
+func mustSaveTrusted() bool { return runtime.GOOS == "darwin" && os.Geteuid() == 0 }
 
 // Commit records cfg as the trusted copy and writes it to path. Every authorized
 // mutation - the installer's component pick, the extension toggles, an install -
@@ -201,12 +208,45 @@ func Commit(cfg Config, path string) error {
 		// trusted copy; that is the pre-existing behaviour and the file is still
 		// the config. But if a copy *is* recorded and we could not update it, the
 		// write would be reverted on the next cycle - refuse rather than mislead.
-		if _, haveTrusted := getTrusted(); haveTrusted {
+		if _, haveTrusted := getTrusted(); haveTrusted || mustSaveTrusted() {
 			return fmt.Errorf("record trusted config: %w", err)
 		}
 	}
-	if err := os.WriteFile(path, canon, 0o644); err != nil {
+	if err := writeConfigMirror(path, canon); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
+}
+
+// writeConfigMirror updates the on-disk copy. The macOS daemon can repair a
+// missing or replaced config without truncating it or following a symlink.
+func writeConfigMirror(path string, data []byte) error {
+	if runtime.GOOS == "darwin" {
+		return writeFileAtomic(path, data)
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// writeFileAtomic stages a readable file beside its destination. A single
+// rename publishes the complete config or preference file.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".extension-guard-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if writeErr == nil {
+		writeErr = tmp.Chmod(0o644)
+	}
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	if err := tmp.Close(); err != nil {
+		writeErr = errors.Join(writeErr, err)
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }

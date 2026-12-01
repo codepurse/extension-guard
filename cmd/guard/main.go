@@ -13,6 +13,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,9 +33,11 @@ import (
 	"github.com/codepurse/extension-guard/internal/updater"
 )
 
+// main validates command input, loads the configuration and dispatches the command.
 func main() {
 	cfgPath := flag.String("config", defaultConfigPath(), "path to extension-ids.json")
-	password := flag.String("password", "", "uninstall password (install-service / uninstall-service / set-password)")
+	password := flag.String("password", "", "uninstall password (prefer the hidden prompt or -password-stdin)")
+	passwordStdin := flag.Bool("password-stdin", false, "read the uninstall password from standard input")
 	extensions := flag.String("extensions", "", "comma-separated extension names: the ones to keep ('select'), or the ones a block governs ('add-block')")
 	pauseFor := flag.String("for", "", "how long 'disable' pauses protection: 30m, 2h, 1d, or a time. Omit to pause until you turn it back on")
 	count := flag.Int("n", defaultActivityCount, "how many entries 'activity' shows")
@@ -63,6 +66,23 @@ func main() {
 		return
 	}
 
+	if *passwordStdin {
+		if *password != "" {
+			must(fmt.Errorf("use either -password-stdin or -password"))
+		}
+		value, err := readPasswordInput(os.Stdin)
+		must(err)
+		*password = value
+	}
+	if runtime.GOOS == "darwin" && needsMacAdmin(cmd) {
+		if os.Geteuid() != 0 {
+			must(fmt.Errorf("%s requires administrator privileges", cmd))
+		}
+		must(os.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"))
+		must(scm.CheckState())
+		must(checkMacServicePaths(cmd, *cfgPath))
+	}
+
 	// Handled before the config is reconciled below. version / check-update don't
 	// need a config at all (and version must work even when it is missing), while
 	// select and commit must see the file as written - reconciling first would
@@ -80,6 +100,9 @@ func main() {
 		activityCmd(*count)
 		return
 	case "select":
+		if runtime.GOOS == "darwin" {
+			requirePassword(*password, "replacing the active extension selection")
+		}
 		selectConfig(*cfgPath, *extensions)
 		return
 	case "blocked":
@@ -90,11 +113,7 @@ func main() {
 		return
 	}
 
-	// LoadTrusted, not LoadConfig: an edited extension-ids.json loses to the
-	// trusted copy here exactly as it does in the service, so status tells the
-	// truth and a toggle applies on top of the enforced set rather than on top of
-	// whatever someone typed into the file.
-	cfg, _, err := policy.LoadTrusted(*cfgPath)
+	cfg, err := loadCommandConfig(cmd, *cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		fmt.Fprintf(os.Stderr, "(looked for config at %s - pass -config to override)\n", *cfgPath)
@@ -109,6 +128,9 @@ func main() {
 	case "verify", "status":
 		printStatus(cfg)
 	case "remove":
+		if runtime.GOOS == "darwin" {
+			requirePassword(*password, "removing browser policies")
+		}
 		must(enforce.Default().Remove(cfg))
 		fmt.Println("policy removed")
 	case "detect":
@@ -151,6 +173,67 @@ func main() {
 	}
 }
 
+// readPasswordInput accepts raw password bytes without trimming whitespace.
+func readPasswordInput(r io.Reader) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, auth.MaxLength+1))
+	if err != nil {
+		return "", fmt.Errorf("read password from standard input: %w", err)
+	}
+	if len(data) == 0 || len(data) > auth.MaxLength {
+		return "", fmt.Errorf("password input must contain 1 to %d bytes", auth.MaxLength)
+	}
+	return string(data), nil
+}
+
+// needsMacAdmin identifies commands that can change system-wide protection.
+func needsMacAdmin(cmd string) bool {
+	switch cmd {
+	case "apply", "remove", "select", "block-browsers", "unblock-browsers", "harden", "unharden",
+		"enable-extension", "disable-extension", "set-password", "run", "watchdog", "install-service",
+		"uninstall-service", "start", "stop", "disable", "enable":
+		return true
+	default:
+		return false
+	}
+}
+
+// checkMacServicePaths confines persistent daemon entry points to the installed
+// binary and config. The root daemon must not later run code from a user’s home.
+func checkMacServicePaths(cmd, config string) error {
+	switch cmd {
+	case "run", "watchdog", "install-service", "enable":
+	default:
+		return nil
+	}
+	const installed = "/Library/Application Support/ExtensionGuard"
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	path, err := filepath.Abs(config)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(exe) != filepath.Join(installed, "guard") ||
+		path != filepath.Join(installed, "extension-ids.json") {
+		return fmt.Errorf("%s requires the installed guard and config; use the macOS installer", cmd)
+	}
+	return nil
+}
+
+// loadCommandConfig keeps status commands read-only. Service entry points may
+// adopt or repair the installed config and report any state error to the caller.
+func loadCommandConfig(cmd, path string) (policy.Config, error) {
+	switch cmd {
+	case "run", "watchdog", "install-service":
+		cfg, _, err := policy.LoadTrusted(path)
+		return cfg, err
+	default:
+		return policy.LoadEnforced(path)
+	}
+}
+
+// runService dispatches lifecycle operations after resolving the config to an absolute path.
 func runService(cmd string, cfg policy.Config, cfgPath, password, pauseFor string) {
 	absCfg, err := filepath.Abs(cfgPath)
 	if err != nil {
@@ -227,6 +310,9 @@ func runService(cmd string, cfg policy.Config, cfgPath, password, pauseFor strin
 		mustService(service.Control(svc, "start"), "start")
 		fmt.Println("service started")
 	case "stop":
+		if runtime.GOOS == "darwin" {
+			requirePassword(password, "stopping the service")
+		}
 		mustService(service.Control(svc, "stop"), "stop")
 		fmt.Println("service stopped")
 	}
@@ -517,6 +603,15 @@ func updateCmd(cfg policy.Config, cfgPath string) {
 	if !rel.Newer(buildinfo.Version) {
 		fmt.Printf("already up to date (running %s, latest %s)\n", buildinfo.Version, rel.Version)
 		return
+	}
+	if runtime.GOOS == "darwin" {
+		// No release carries a macOS build yet, and the names this would ask for -
+		// "guard", "extension-guard-status" - are the ones a Linux build would be
+		// published under. Refusing is the difference between "not yet" and
+		// swapping an ELF binary in over a running daemon.
+		fmt.Fprintf(os.Stderr, "%s is available (running %s), but there is no macOS release to install it from yet.\n"+
+			"Build it and re-run installer/macos/install.sh - see docs/macos.md.\n", rel.Version, buildinfo.Version)
+		os.Exit(1)
 	}
 	fmt.Printf("updating %s -> %s\n", buildinfo.Version, rel.Version)
 

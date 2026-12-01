@@ -342,3 +342,6 @@ func AcquireSingleton(name string) bool {
 	}
 	return callErr != syscall.Errno(windows.ERROR_ALREADY_EXISTS)
 }
+
+// CheckState is used by macOS commands to check their on-disk state store.
+func CheckState() error { return nil }
